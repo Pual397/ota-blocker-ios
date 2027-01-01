@@ -1,0 +1,63 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build OTABlocker.ipa
+        run: |
+          set -euo pipefail
+
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "Using iOS SDK: ${SDK_PATH}"
+
+          rm -rf build
+          mkdir -p build/Payload/OTABlocker.app
+
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "${SDK_PATH}" \
+            -miphoneos-version-min=14.0 \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -Wextra \
+            -Wno-unused-parameter \
+            -framework UIKit \
+            -framework Foundation \
+            src/main.m \
+            src/AppDelegate.m \
+            src/ViewController.m \
+            src/UpdateController.m \
+            src/RootSpawn.m \
+            -o build/Payload/OTABlocker.app/OTABlocker
+
+          cp Info.plist build/Payload/OTABlocker.app/Info.plist
+          python3 scripts/gen_icon.py build/Payload/OTABlocker.app
+
+          codesign --force --sign - \
+            --entitlements entitlements.plist \
+            --generate-entitlement-der \
+            build/Payload/OTABlocker.app/OTABlocker
+
+          echo "=== Verifying signature and entitlements ==="
+          codesign -dv --entitlements :- build/Payload/OTABlocker.app/OTABlocker
+
+          (cd build && zip -qr OTABlocker.ipa Payload)
+          ls -lh build/OTABlocker.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OTABlocker-ipa
+          path: build/OTABlocker.ipa
+          if-no-files-found: error
