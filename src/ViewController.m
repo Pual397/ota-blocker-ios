@@ -15,7 +15,7 @@
 @property (nonatomic, strong) UIButton *disableButton;
 @property (nonatomic, strong) UIButton *restoreButton;
 @property (nonatomic, strong) UITextView *logTextView;
-@property (nonatomic, strong) UIButton *copyLogButton;
+@property (nonatomic, strong) UIButton *logCopyButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 
 @end
@@ -144,14 +144,14 @@
     logHeader.textColor = [UIColor secondaryLabelColor];
     [self.view addSubview:logHeader];
 
-    self.copyLogButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.copyLogButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.copyLogButton setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
-    [self.copyLogButton setTitle:@" 复制" forState:UIControlStateNormal];
-    self.copyLogButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
-    self.copyLogButton.tintColor = [UIColor systemBlueColor];
-    [self.copyLogButton addTarget:self action:@selector(onCopyLogTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.copyLogButton];
+    self.logCopyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.logCopyButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.logCopyButton setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
+    [self.logCopyButton setTitle:@" 复制" forState:UIControlStateNormal];
+    self.logCopyButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    self.logCopyButton.tintColor = [UIColor systemBlueColor];
+    [self.logCopyButton addTarget:self action:@selector(onCopyLogTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.logCopyButton];
 
     self.logTextView = [[UITextView alloc] init];
     self.logTextView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -205,11 +205,11 @@
         [logHeader.topAnchor constraintEqualToAnchor:self.restoreButton.bottomAnchor constant:24.0],
         [logHeader.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24.0],
 
-        [self.copyLogButton.centerYAnchor constraintEqualToAnchor:logHeader.centerYAnchor],
-        [self.copyLogButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24.0],
+        [self.logCopyButton.centerYAnchor constraintEqualToAnchor:logHeader.centerYAnchor],
+        [self.logCopyButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24.0],
 
         [self.spinner.centerYAnchor constraintEqualToAnchor:logHeader.centerYAnchor],
-        [self.spinner.trailingAnchor constraintEqualToAnchor:self.copyLogButton.leadingAnchor constant:-10.0],
+        [self.spinner.trailingAnchor constraintEqualToAnchor:self.logCopyButton.leadingAnchor constant:-10.0],
 
         [self.logTextView.topAnchor constraintEqualToAnchor:logHeader.bottomAnchor constant:8.0],
         [self.logTextView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
@@ -344,17 +344,17 @@
     NSString *text = self.logTextView.text ?: @"";
     [UIPasteboard generalPasteboard].string = text;
 
-    [self.copyLogButton setImage:[UIImage systemImageNamed:@"checkmark"] forState:UIControlStateNormal];
-    [self.copyLogButton setTitle:@" 已复制" forState:UIControlStateNormal];
-    self.copyLogButton.tintColor = [UIColor systemGreenColor];
+    [self.logCopyButton setImage:[UIImage systemImageNamed:@"checkmark"] forState:UIControlStateNormal];
+    [self.logCopyButton setTitle:@" 已复制" forState:UIControlStateNormal];
+    self.logCopyButton.tintColor = [UIColor systemGreenColor];
 
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf.copyLogButton setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
-        [strongSelf.copyLogButton setTitle:@" 复制" forState:UIControlStateNormal];
-        strongSelf.copyLogButton.tintColor = [UIColor systemBlueColor];
+        [strongSelf.logCopyButton setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
+        [strongSelf.logCopyButton setTitle:@" 复制" forState:UIControlStateNormal];
+        strongSelf.logCopyButton.tintColor = [UIColor systemBlueColor];
     });
 }
 
