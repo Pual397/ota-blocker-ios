@@ -34,7 +34,6 @@ jobs:
             -Wno-unused-parameter \
             -framework UIKit \
             -framework Foundation \
-            -lsqlite3 \
             src/main.m \
             src/AppDelegate.m \
             src/ViewController.m \
