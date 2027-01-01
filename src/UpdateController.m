@@ -14,6 +14,21 @@
 #import <sys/sysctl.h>
 #import <unistd.h>
 
+@protocol OTAFollowUpItemProtocol <NSObject>
+@optional
+- (NSString *)uniqueIdentifier;
+- (NSString *)clientIdentifier;
+- (NSString *)groupIdentifier;
+- (NSString *)title;
+@end
+
+@protocol OTAFollowUpControllerProtocol <NSObject>
+@optional
+- (instancetype)initWithClientIdentifier:(NSString *)clientIdentifier;
+- (NSArray<id<OTAFollowUpItemProtocol>> *)pendingFollowUpItems:(NSError **)error;
+- (BOOL)clearPendingFollowUpItemsWithUniqueIdentifiers:(NSArray<NSString *> *)identifiers error:(NSError **)error;
+@end
+
 typedef int (*proc_pidpath_fn)(int pid, void *buffer, uint32_t buffersize);
 
 static proc_pidpath_fn resolveProcPidPath(void) {
@@ -512,14 +527,152 @@ static void disableAutoUpdatePreferences(uid_t mobileUid, gid_t mobileGid, NSMut
     appendLog(logOut, @"[OK] Automatic updates & security responses set to OFF");
 }
 
-static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, NSMutableString *logOut) {
-    const char *dbPath = "/var/mobile/Library/CoreFollowUp/items.db";
-    struct stat st;
-    if (lstat(dbPath, &st) != 0) {
-        appendLog(logOut, @"[INFO] CoreFollowUp database not found (skipped)");
+static BOOL isSoftwareUpdateFollowUpItem(id<OTAFollowUpItemProtocol> item) {
+    NSString *clientId = ([item respondsToSelector:@selector(clientIdentifier)] ? [item clientIdentifier] : nil) ?: @"";
+    NSString *uniqueId = ([item respondsToSelector:@selector(uniqueIdentifier)] ? [item uniqueIdentifier] : nil) ?: @"";
+    NSString *groupId = ([item respondsToSelector:@selector(groupIdentifier)] ? [item groupIdentifier] : nil) ?: @"";
+    NSString *title = ([item respondsToSelector:@selector(title)] ? [item title] : nil) ?: @"";
+
+    NSString *combinedLower = [[NSString stringWithFormat:@"%@ %@ %@", clientId, uniqueId, groupId] lowercaseString];
+    NSArray<NSString *> *idTokens = @[
+        @"softwareupdate",
+        @"com.apple.su.",
+        @"com.apple.sus",
+        @"osupdate",
+        @"software_update",
+        @"mobilesoftwareupdate",
+    ];
+    for (NSString *tok in idTokens) {
+        if ([combinedLower containsString:tok]) {
+            return YES;
+        }
+    }
+
+    NSString *titleLower = [title lowercaseString];
+    if ([title hasPrefix:@"更新到"] ||
+        [title hasPrefix:@"升级到"] ||
+        [title containsString:@"软件更新"] ||
+        [titleLower containsString:@"software update"] ||
+        [titleLower containsString:@"update to ios"] ||
+        [titleLower containsString:@"update to ipados"]) {
+        return YES;
+    }
+
+    return NO;
+}
+
+static void clearSoftwareUpdateFollowUpViaFramework(NSMutableString *logOut) {
+    void *handle = dlopen("/System/Library/PrivateFrameworks/CoreFollowUp.framework/CoreFollowUp", RTLD_LAZY);
+    if (!handle) {
+        appendLog(logOut, @"[WARN] Could not load CoreFollowUp.framework: %s", dlerror() ?: "unknown");
         return;
     }
 
+    Class ctrlClass = NSClassFromString(@"FLFollowUpController");
+    if (!ctrlClass) {
+        appendLog(logOut, @"[WARN] FLFollowUpController class not found");
+        return;
+    }
+
+    NSMutableSet<NSString *> *seenUniqueIds = [NSMutableSet set];
+    NSMutableArray<id<OTAFollowUpItemProtocol>> *allItems = [NSMutableArray array];
+
+    NSArray *clientIdsToQuery = @[
+        [NSNull null],
+        @"com.apple.SoftwareUpdateServices",
+        @"com.apple.softwareupdateservicesd",
+        @"com.apple.softwareupdate",
+        @"com.apple.SoftwareUpdate",
+        @"com.apple.MobileSoftwareUpdate",
+        @"com.apple.SoftwareUpdateSettings",
+        @"com.apple.su.followup",
+        @"com.apple.sus",
+    ];
+
+    for (id clientObj in clientIdsToQuery) {
+        NSString *cid = (clientObj == [NSNull null]) ? nil : (NSString *)clientObj;
+        id<OTAFollowUpControllerProtocol> ctrl = [[ctrlClass alloc] initWithClientIdentifier:cid];
+        if (!ctrl || ![ctrl respondsToSelector:@selector(pendingFollowUpItems:)]) continue;
+
+        NSError *err = nil;
+        NSArray<id<OTAFollowUpItemProtocol>> *items = [ctrl pendingFollowUpItems:&err];
+        if (err && cid == nil) {
+            appendLog(logOut, @"[WARN] FLFollowUpController(nil) error: %@", err.localizedDescription);
+        }
+        for (id<OTAFollowUpItemProtocol> item in items) {
+            NSString *uid = ([item respondsToSelector:@selector(uniqueIdentifier)] ? [item uniqueIdentifier] : nil) ?: @"";
+            if (uid.length > 0 && ![seenUniqueIds containsObject:uid]) {
+                [seenUniqueIds addObject:uid];
+                [allItems addObject:item];
+            }
+        }
+    }
+
+    appendLog(logOut, @"[INFO] CoreFollowUp pending items found: %lu", (unsigned long)allItems.count);
+
+    int clearedCount = 0;
+    for (id<OTAFollowUpItemProtocol> item in allItems) {
+        NSString *clientId = ([item respondsToSelector:@selector(clientIdentifier)] ? [item clientIdentifier] : nil) ?: @"";
+        NSString *uniqueId = ([item respondsToSelector:@selector(uniqueIdentifier)] ? [item uniqueIdentifier] : nil) ?: @"";
+        NSString *title = ([item respondsToSelector:@selector(title)] ? [item title] : nil) ?: @"";
+
+        if (isSoftwareUpdateFollowUpItem(item)) {
+            id<OTAFollowUpControllerProtocol> clearCtrl = [[ctrlClass alloc] initWithClientIdentifier:(clientId.length > 0 ? clientId : nil)];
+            NSError *clearErr = nil;
+            BOOL ok = [clearCtrl clearPendingFollowUpItemsWithUniqueIdentifiers:@[uniqueId] error:&clearErr];
+            if (ok) {
+                appendLog(logOut, @"[OK] Cleared FollowUp: %@ | %@ (%@)", clientId, title, uniqueId);
+                clearedCount++;
+            } else {
+                appendLog(logOut, @"[WARN] Failed to clear FollowUp %@: %@", uniqueId, clearErr.localizedDescription ?: @"unknown");
+            }
+        } else {
+            appendLog(logOut, @"[INFO] Kept non-OTA FollowUp: %@ | %@", clientId, title);
+        }
+    }
+
+    if (clearedCount == 0 && allItems.count > 0) {
+        appendLog(logOut, @"[INFO] No OTA FollowUp item matched among %lu pending item(s)", (unsigned long)allItems.count);
+    }
+}
+
+static void findFollowUpDBsInDir(const char *dirPath, int maxDepth, NSMutableArray<NSString *> *found) {
+    if (maxDepth < 0) return;
+    DIR *dir = opendir(dirPath);
+    if (!dir) return;
+
+    struct dirent *entry = NULL;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        size_t len = strlen(dirPath) + 1 + strlen(entry->d_name) + 1;
+        char *child = (char *)malloc(len);
+        if (!child) break;
+        snprintf(child, len, "%s/%s", dirPath, entry->d_name);
+
+        struct stat st;
+        if (lstat(child, &st) == 0) {
+            if (S_ISREG(st.st_mode)) {
+                if (strcmp(entry->d_name, "items.db") == 0 ||
+                    strcmp(entry->d_name, "items.sqlite") == 0 ||
+                    strcmp(entry->d_name, "items.sqlite3") == 0 ||
+                    strstr(entry->d_name, "followup") != NULL ||
+                    strstr(entry->d_name, "FollowUp") != NULL) {
+                    NSString *p = [NSString stringWithUTF8String:child];
+                    if (p && ([p hasSuffix:@".db"] || [p hasSuffix:@".sqlite"] || [p hasSuffix:@".sqlite3"])) {
+                        [found addObject:p];
+                    }
+                }
+            } else if (S_ISDIR(st.st_mode) && maxDepth > 0) {
+                findFollowUpDBsInDir(child, maxDepth - 1, found);
+            }
+        }
+        free(child);
+    }
+    closedir(dir);
+}
+
+static void cleanSingleFollowUpDB(const char *dbPath, uid_t mobileUid, gid_t mobileGid, NSMutableString *logOut) {
+    appendLog(logOut, @"[INFO] Inspecting FollowUp DB: %s", dbPath);
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
         appendLog(logOut, @"[WARN] Failed to open CoreFollowUp DB: %s", db ? sqlite3_errmsg(db) : "unknown");
@@ -560,7 +713,7 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
     }
 
     if (idCols.count == 0 && !hasTitleCol) {
-        appendLog(logOut, @"[WARN] CoreFollowUp items table schema unrecognized");
+        appendLog(logOut, @"[INFO] No 'items' table in %s (skipped)", dbPath);
         sqlite3_close(db);
         return;
     }
@@ -582,7 +735,6 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
     }
     NSString *whereClause = [clauses componentsJoinedByString:@" OR "];
 
-    // Log matched items before deletion for transparency
     if (hasTitleCol && idCols.count > 0) {
         NSString *selSql = [NSString stringWithFormat:@"SELECT %@, title FROM items WHERE %@;", idCols[0], whereClause];
         sqlite3_stmt *selStmt = NULL;
@@ -590,7 +742,7 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
             while (sqlite3_step(selStmt) == SQLITE_ROW) {
                 const unsigned char *c0 = sqlite3_column_text(selStmt, 0);
                 const unsigned char *c1 = sqlite3_column_text(selStmt, 1);
-                appendLog(logOut, @"[INFO] Matched FollowUp: %s | %s",
+                appendLog(logOut, @"[INFO] Matched FollowUp DB row: %s | %s",
                           c0 ? (const char *)c0 : "(null)",
                           c1 ? (const char *)c1 : "(null)");
             }
@@ -608,23 +760,23 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
 
     NSString *delItems = [NSString stringWithFormat:@"DELETE FROM items WHERE %@;", whereClause];
     char *errMsg = NULL;
+    int removed = 0;
     if (sqlite3_exec(db, delItems.UTF8String, NULL, NULL, &errMsg) == SQLITE_OK) {
-        int removed = sqlite3_changes(db);
-        appendLog(logOut, @"[OK] Removed %d Software Update FollowUp banner item(s)", removed);
+        removed = sqlite3_changes(db);
+        appendLog(logOut, @"[OK] Removed %d FollowUp DB item(s) from %s", removed, dbPath);
     } else {
         appendLog(logOut, @"[WARN] CoreFollowUp delete failed: %s", errMsg ? errMsg : "unknown");
         if (errMsg) sqlite3_free(errMsg);
     }
 
-    // If 0 removed, log remaining FollowUp identifiers/titles to aid troubleshooting
-    if (sqlite3_changes(db) == 0 && hasTitleCol && idCols.count > 0) {
+    if (removed == 0 && hasTitleCol && idCols.count > 0) {
         NSString *remSql = [NSString stringWithFormat:@"SELECT %@, title FROM items LIMIT 10;", idCols[0]];
         sqlite3_stmt *remStmt = NULL;
         if (sqlite3_prepare_v2(db, remSql.UTF8String, -1, &remStmt, NULL) == SQLITE_OK) {
             while (sqlite3_step(remStmt) == SQLITE_ROW) {
                 const unsigned char *c0 = sqlite3_column_text(remStmt, 0);
                 const unsigned char *c1 = sqlite3_column_text(remStmt, 1);
-                appendLog(logOut, @"[DEBUG] Remaining FollowUp: %s | %s",
+                appendLog(logOut, @"[DEBUG] Remaining DB FollowUp: %s | %s",
                           c0 ? (const char *)c0 : "(null)",
                           c1 ? (const char *)c1 : "(null)");
             }
@@ -635,16 +787,38 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
     sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
     sqlite3_close(db);
 
-    // Ensure mobile:mobile ownership on DB and WAL/SHM files so followupd can write cleanly
-    const char *dbFiles[] = {
-        "/var/mobile/Library/CoreFollowUp/items.db",
-        "/var/mobile/Library/CoreFollowUp/items.db-wal",
-        "/var/mobile/Library/CoreFollowUp/items.db-shm",
-    };
-    for (size_t i = 0; i < sizeof(dbFiles) / sizeof(dbFiles[0]); i++) {
-        if (lstat(dbFiles[i], &st) == 0) {
-            chown(dbFiles[i], mobileUid, mobileGid);
+    NSString *base = [NSString stringWithUTF8String:dbPath];
+    NSArray<NSString *> *dbFiles = @[
+        base,
+        [base stringByAppendingString:@"-wal"],
+        [base stringByAppendingString:@"-shm"],
+    ];
+    struct stat st;
+    for (NSString *f in dbFiles) {
+        if (lstat(f.fileSystemRepresentation, &st) == 0) {
+            chown(f.fileSystemRepresentation, mobileUid, mobileGid);
         }
+    }
+}
+
+static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, NSMutableString *logOut) {
+    NSMutableArray<NSString *> *foundDBs = [NSMutableArray array];
+    const char *searchRoots[] = {
+        "/var/mobile/Library/CoreFollowUp",
+        "/var/root/Library/CoreFollowUp",
+        "/var/mobile/Containers/Data/InternalDaemon",
+    };
+    for (size_t i = 0; i < sizeof(searchRoots) / sizeof(searchRoots[0]); i++) {
+        findFollowUpDBsInDir(searchRoots[i], 3, foundDBs);
+    }
+
+    if (foundDBs.count == 0) {
+        appendLog(logOut, @"[INFO] No CoreFollowUp SQLite DB found in standard/container paths");
+        return;
+    }
+
+    for (NSString *dbPath in foundDBs) {
+        cleanSingleFollowUpDB(dbPath.fileSystemRepresentation, mobileUid, mobileGid, logOut);
     }
 }
 
@@ -702,8 +876,9 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
     disableAutoUpdatePreferences(mobileUid, mobileGid, logOut);
 
     appendLog(logOut, @"[3/5] Removing Settings home page FollowUp update banner...");
+    clearSoftwareUpdateFollowUpViaFramework(logOut);
     clearSoftwareUpdateFollowUpItems(mobileUid, mobileGid, logOut);
-    // Restart followupd/Preferences after DB update so Settings immediately reflects changes
+    // Restart followupd/Preferences after FollowUp cleanup so Settings immediately reflects changes
     killTargetProcesses(logOut, YES);
 
     appendLog(logOut, @"[4/5] Clearing cached OTA descriptors and assets...");
