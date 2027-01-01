@@ -1,0 +1,442 @@
+#import "UpdateController.h"
+
+#import <dirent.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <grp.h>
+#import <pwd.h>
+#import <signal.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <unistd.h>
+
+typedef int (*proc_pidpath_fn)(int pid, void *buffer, uint32_t buffersize);
+
+static proc_pidpath_fn resolveProcPidPath(void) {
+    static proc_pidpath_fn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fn = (proc_pidpath_fn)dlsym(RTLD_DEFAULT, "proc_pidpath");
+    });
+    return fn;
+}
+
+static const char *kMobileAssetDir = "/var/MobileSoftwareUpdate/MobileAsset";
+static const char *kAssetsV2Dir = "/var/MobileSoftwareUpdate/MobileAsset/AssetsV2";
+
+static void appendLog(NSMutableString *logOut, NSString *format, ...) {
+    if (!logOut) return;
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    [logOut appendString:line];
+    [logOut appendString:@"\n"];
+}
+
+static BOOL matchesTargetProcessName(const char *name) {
+    if (!name || name[0] == '\0') return NO;
+    static const char *kTargets[] = {
+        "softwareupdateservicesd",
+        "softwareupdated",
+        "com.apple.MobileSoftwareUpdate.CleanupPreparePathService",
+        "Preferences",
+    };
+    size_t count = sizeof(kTargets) / sizeof(kTargets[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(name, kTargets[i]) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void killTargetProcesses(NSMutableString *logOut) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) {
+        appendLog(logOut, @"[WARN] Failed to query process list (errno=%d)", errno);
+        return;
+    }
+
+    size += sizeof(struct kinfo_proc) * 16;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(size);
+    if (!procs) {
+        appendLog(logOut, @"[WARN] Out of memory querying processes");
+        return;
+    }
+
+    if (sysctl(mib, 4, procs, &size, NULL, 0) != 0) {
+        appendLog(logOut, @"[WARN] sysctl KERN_PROC_ALL failed (errno=%d)", errno);
+        free(procs);
+        return;
+    }
+
+    pid_t selfPid = getpid();
+    size_t procCount = size / sizeof(struct kinfo_proc);
+    int killedCount = 0;
+
+    for (size_t i = 0; i < procCount; i++) {
+        pid_t pid = procs[i].kp_proc.p_pid;
+        if (pid <= 0 || pid == selfPid) continue;
+
+        char pathBuf[4096];
+        memset(pathBuf, 0, sizeof(pathBuf));
+        const char *baseName = NULL;
+
+        proc_pidpath_fn pidPathFn = resolveProcPidPath();
+        if (pidPathFn && pidPathFn(pid, pathBuf, sizeof(pathBuf)) > 0) {
+            const char *slash = strrchr(pathBuf, '/');
+            baseName = slash ? (slash + 1) : pathBuf;
+        } else {
+            baseName = procs[i].kp_proc.p_comm;
+        }
+
+        if (matchesTargetProcessName(baseName)) {
+            if (kill(pid, SIGKILL) == 0) {
+                appendLog(logOut, @"[OK] Killed %s (pid=%d)", baseName, pid);
+                killedCount++;
+            } else if (errno != ESRCH) {
+                appendLog(logOut, @"[WARN] Failed to kill %s (pid=%d, errno=%d)", baseName, pid, errno);
+            }
+        }
+    }
+
+    free(procs);
+    if (killedCount == 0) {
+        appendLog(logOut, @"[INFO] No target update processes were running");
+    } else {
+        usleep(150000);
+    }
+}
+
+static int clearImmutableRecursive(const char *path, NSMutableString *logOut) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        appendLog(logOut, @"[ERR] lstat failed for %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    if (!S_ISLNK(st.st_mode) && (st.st_flags & SF_IMMUTABLE) != 0) {
+        uint32_t newFlags = st.st_flags & ~(uint32_t)SF_IMMUTABLE;
+        if (chflags(path, newFlags) != 0) {
+            appendLog(logOut, @"[ERR] chflags clear failed for %s: %s", path, strerror(errno));
+            return -1;
+        }
+    }
+
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (!dir) {
+            appendLog(logOut, @"[ERR] opendir failed for %s: %s", path, strerror(errno));
+            return -1;
+        }
+
+        int rc = 0;
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            size_t len = strlen(path) + 1 + strlen(entry->d_name) + 1;
+            char *child = (char *)malloc(len);
+            if (!child) {
+                rc = -1;
+                break;
+            }
+            snprintf(child, len, "%s/%s", path, entry->d_name);
+            if (clearImmutableRecursive(child, logOut) != 0) {
+                rc = -1;
+            }
+            free(child);
+        }
+        closedir(dir);
+        return rc;
+    }
+
+    return 0;
+}
+
+static int mkdirP(const char *path, mode_t mode, NSMutableString *logOut) {
+    char tmp[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) {
+        appendLog(logOut, @"[ERR] Invalid directory path");
+        return -1;
+    }
+
+    memcpy(tmp, path, len + 1);
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[len - 1] = '\0';
+        len--;
+    }
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+                appendLog(logOut, @"[ERR] mkdir failed for %s: %s", tmp, strerror(errno));
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+        appendLog(logOut, @"[ERR] mkdir failed for %s: %s", tmp, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int removeRecursive(const char *path, NSMutableString *logOut) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        appendLog(logOut, @"[ERR] lstat failed for %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    if (!S_ISLNK(st.st_mode) && (st.st_flags & SF_IMMUTABLE) != 0) {
+        chflags(path, st.st_flags & ~(uint32_t)SF_IMMUTABLE);
+    }
+
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (!dir) {
+            appendLog(logOut, @"[ERR] opendir failed for %s: %s", path, strerror(errno));
+            return -1;
+        }
+
+        int rc = 0;
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            size_t len = strlen(path) + 1 + strlen(entry->d_name) + 1;
+            char *child = (char *)malloc(len);
+            if (!child) {
+                rc = -1;
+                break;
+            }
+            snprintf(child, len, "%s/%s", path, entry->d_name);
+            if (removeRecursive(child, logOut) != 0) {
+                rc = -1;
+            }
+            free(child);
+        }
+        closedir(dir);
+
+        if (rc != 0) return rc;
+
+        if (rmdir(path) != 0) {
+            appendLog(logOut, @"[ERR] rmdir failed for %s: %s", path, strerror(errno));
+            return -1;
+        }
+        return 0;
+    }
+
+    if (unlink(path) != 0) {
+        appendLog(logOut, @"[ERR] unlink failed for %s: %s", path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int chmodRecursive(const char *path, mode_t mode, NSMutableString *logOut) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        appendLog(logOut, @"[ERR] lstat failed for %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    if (!S_ISLNK(st.st_mode)) {
+        if (chmod(path, mode) != 0) {
+            appendLog(logOut, @"[ERR] chmod failed for %s: %s", path, strerror(errno));
+            return -1;
+        }
+    }
+
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (!dir) return -1;
+        int rc = 0;
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            size_t len = strlen(path) + 1 + strlen(entry->d_name) + 1;
+            char *child = (char *)malloc(len);
+            if (!child) { rc = -1; break; }
+            snprintf(child, len, "%s/%s", path, entry->d_name);
+            if (chmodRecursive(child, mode, logOut) != 0) rc = -1;
+            free(child);
+        }
+        closedir(dir);
+        return rc;
+    }
+
+    return 0;
+}
+
+static int chownRecursive(const char *path, uid_t uid, gid_t gid, NSMutableString *logOut) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        appendLog(logOut, @"[ERR] lstat failed for %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    if (lchown(path, uid, gid) != 0) {
+        appendLog(logOut, @"[ERR] lchown failed for %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (!dir) return -1;
+        int rc = 0;
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            size_t len = strlen(path) + 1 + strlen(entry->d_name) + 1;
+            char *child = (char *)malloc(len);
+            if (!child) { rc = -1; break; }
+            snprintf(child, len, "%s/%s", path, entry->d_name);
+            if (chownRecursive(child, uid, gid, logOut) != 0) rc = -1;
+            free(child);
+        }
+        closedir(dir);
+        return rc;
+    }
+
+    return 0;
+}
+
+@implementation UpdateController
+
++ (OTAUpdateState)currentUpdateState:(NSString * _Nullable * _Nullable)detailOut {
+    struct stat st;
+    if (lstat(kAssetsV2Dir, &st) != 0) {
+        if (errno == ENOENT) {
+            if (detailOut) {
+                *detailOut = @"AssetsV2 目录不存在（未锁定）";
+            }
+            return OTAUpdateStateEnabled;
+        }
+        if (detailOut) {
+            *detailOut = [NSString stringWithFormat:@"无法读取状态 (errno=%d: %s)", errno, strerror(errno)];
+        }
+        return OTAUpdateStateUnknown;
+    }
+
+    BOOL immutable = (st.st_flags & SF_IMMUTABLE) != 0;
+    if (detailOut) {
+        *detailOut = [NSString stringWithFormat:@"SF_IMMUTABLE: %@ | mode: %04o | uid: %u",
+                      immutable ? @"ON (已锁定)" : @"OFF (未锁定)",
+                      (unsigned int)(st.st_mode & 07777),
+                      (unsigned int)st.st_uid];
+    }
+    return immutable ? OTAUpdateStateDisabled : OTAUpdateStateEnabled;
+}
+
++ (int)executeDisableUpdates:(NSMutableString *)logOut {
+    if (geteuid() != 0) {
+        appendLog(logOut, @"[ERR] Root privileges required (euid=%u). Install via TrollStore or jailbreak.", (unsigned int)geteuid());
+        return 1;
+    }
+
+    appendLog(logOut, @"[1/7] Terminating OTA update daemons and Preferences...");
+    killTargetProcesses(logOut);
+
+    appendLog(logOut, @"[2/7] Clearing SF_IMMUTABLE flags on MobileAsset...");
+    if (clearImmutableRecursive(kMobileAssetDir, logOut) != 0) {
+        return 2;
+    }
+
+    appendLog(logOut, @"[3/7] Ensuring AssetsV2 directory exists...");
+    if (mkdirP(kAssetsV2Dir, 0755, logOut) != 0) {
+        return 3;
+    }
+
+    appendLog(logOut, @"[4/7] Removing AssetsV2 directory...");
+    if (removeRecursive(kAssetsV2Dir, logOut) != 0) {
+        return 4;
+    }
+
+    appendLog(logOut, @"[5/7] Recreating empty AssetsV2 directory...");
+    if (mkdirP(kAssetsV2Dir, 0755, logOut) != 0) {
+        return 5;
+    }
+
+    appendLog(logOut, @"[6/7] Setting permissions (0777) and owner (mobile:mobile)...");
+    if (chmodRecursive(kAssetsV2Dir, 0777, logOut) != 0) {
+        return 6;
+    }
+
+    uid_t mobileUid = 501;
+    gid_t mobileGid = 501;
+    struct passwd *pw = getpwnam("mobile");
+    if (pw) {
+        mobileUid = pw->pw_uid;
+        mobileGid = pw->pw_gid;
+    }
+    struct group *gr = getgrnam("mobile");
+    if (gr) {
+        mobileGid = gr->gr_gid;
+    }
+
+    if (chownRecursive(kAssetsV2Dir, mobileUid, mobileGid, logOut) != 0) {
+        return 7;
+    }
+
+    appendLog(logOut, @"[7/7] Setting SF_IMMUTABLE (schg/schange/simmutable) on AssetsV2...");
+    struct stat st;
+    if (lstat(kAssetsV2Dir, &st) != 0) {
+        appendLog(logOut, @"[ERR] lstat failed on AssetsV2: %s", strerror(errno));
+        return 8;
+    }
+    if (chflags(kAssetsV2Dir, st.st_flags | SF_IMMUTABLE) != 0) {
+        appendLog(logOut, @"[ERR] chflags SF_IMMUTABLE failed: %s", strerror(errno));
+        return 9;
+    }
+
+    if (lstat(kAssetsV2Dir, &st) != 0 || (st.st_flags & SF_IMMUTABLE) == 0) {
+        appendLog(logOut, @"[ERR] Verification failed: SF_IMMUTABLE flag not present");
+        return 10;
+    }
+
+    appendLog(logOut, @"[DONE] Updates disabled successfully.");
+    return 0;
+}
+
++ (int)executeRestoreUpdates:(NSMutableString *)logOut {
+    if (geteuid() != 0) {
+        appendLog(logOut, @"[ERR] Root privileges required (euid=%u). Install via TrollStore or jailbreak.", (unsigned int)geteuid());
+        return 1;
+    }
+
+    appendLog(logOut, @"[1/2] Clearing SF_IMMUTABLE flags recursively on MobileAsset...");
+    if (clearImmutableRecursive(kMobileAssetDir, logOut) != 0) {
+        return 2;
+    }
+
+    appendLog(logOut, @"[2/2] Verifying AssetsV2 flags...");
+    struct stat st;
+    if (lstat(kAssetsV2Dir, &st) == 0 && (st.st_flags & SF_IMMUTABLE) != 0) {
+        appendLog(logOut, @"[ERR] Verification failed: SF_IMMUTABLE flag is still set");
+        return 3;
+    }
+
+    appendLog(logOut, @"[DONE] Updates restored successfully.");
+    return 0;
+}
+
+@end
