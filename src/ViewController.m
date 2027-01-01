@@ -8,6 +8,8 @@
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *statusTitleLabel;
 @property (nonatomic, strong) UILabel *statusDetailLabel;
+@property (nonatomic, strong) UILabel *serverStatusLabel;
+@property (nonatomic, strong) UILabel *serverSummaryLabel;
 @property (nonatomic, strong) UIButton *disableButton;
 @property (nonatomic, strong) UIButton *restoreButton;
 @property (nonatomic, strong) UITextView *logTextView;
@@ -68,6 +70,27 @@
     self.statusDetailLabel.textColor = [UIColor secondaryLabelColor];
     self.statusDetailLabel.numberOfLines = 0;
     [self.statusCard addSubview:self.statusDetailLabel];
+
+    UIView *divider = [[UIView alloc] init];
+    divider.translatesAutoresizingMaskIntoConstraints = NO;
+    divider.backgroundColor = [UIColor separatorColor];
+    [self.statusCard addSubview:divider];
+
+    self.serverStatusLabel = [[UILabel alloc] init];
+    self.serverStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.serverStatusLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
+    self.serverStatusLabel.textColor = [UIColor secondaryLabelColor];
+    self.serverStatusLabel.numberOfLines = 0;
+    self.serverStatusLabel.text = @"mesu.apple.com: 检测中...\ngdmf.apple.com: 检测中...";
+    [self.statusCard addSubview:self.serverStatusLabel];
+
+    self.serverSummaryLabel = [[UILabel alloc] init];
+    self.serverSummaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.serverSummaryLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    self.serverSummaryLabel.textColor = [UIColor secondaryLabelColor];
+    self.serverSummaryLabel.numberOfLines = 0;
+    self.serverSummaryLabel.text = @"更新服务器连通性：正在检测...";
+    [self.statusCard addSubview:self.serverSummaryLabel];
 
     // Disable Button
     self.disableButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -133,7 +156,20 @@
         [self.statusDetailLabel.topAnchor constraintEqualToAnchor:self.statusTitleLabel.bottomAnchor constant:8.0],
         [self.statusDetailLabel.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
         [self.statusDetailLabel.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
-        [self.statusDetailLabel.bottomAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:-18.0],
+
+        [divider.topAnchor constraintEqualToAnchor:self.statusDetailLabel.bottomAnchor constant:12.0],
+        [divider.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
+        [divider.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
+        [divider.heightAnchor constraintEqualToConstant:0.5],
+
+        [self.serverSummaryLabel.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:10.0],
+        [self.serverSummaryLabel.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
+        [self.serverSummaryLabel.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
+
+        [self.serverStatusLabel.topAnchor constraintEqualToAnchor:self.serverSummaryLabel.bottomAnchor constant:6.0],
+        [self.serverStatusLabel.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
+        [self.serverStatusLabel.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
+        [self.serverStatusLabel.bottomAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:-16.0],
 
         [self.disableButton.topAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:20.0],
         [self.disableButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
@@ -176,6 +212,31 @@
             break;
     }
     self.statusDetailLabel.text = [NSString stringWithFormat:@"路径: /var/MobileSoftwareUpdate/MobileAsset/AssetsV2\n%@", detail ?: @""];
+    [self refreshServerConnectivity];
+}
+
+- (void)refreshServerConnectivity {
+    self.serverSummaryLabel.text = @"更新服务器连通性：正在检测...";
+    self.serverSummaryLabel.textColor = [UIColor secondaryLabelColor];
+    self.serverStatusLabel.text = @"mesu.apple.com: 检测中...\ngdmf.apple.com: 检测中...";
+
+    __weak typeof(self) weakSelf = self;
+    [UpdateController checkUpdateServersWithCompletion:^(NSString *mesuStatus, BOOL mesuBlocked, NSString *gdmfStatus, BOOL gdmfBlocked) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        strongSelf.serverStatusLabel.text = [NSString stringWithFormat:@"mesu.apple.com: %@\ngdmf.apple.com: %@", mesuStatus, gdmfStatus];
+        if (mesuBlocked && gdmfBlocked) {
+            strongSelf.serverSummaryLabel.text = @"提示：设备已屏蔽更新服务器链接";
+            strongSelf.serverSummaryLabel.textColor = [UIColor systemGreenColor];
+        } else if (mesuBlocked || gdmfBlocked) {
+            strongSelf.serverSummaryLabel.text = @"提示：仅部分更新服务器已屏蔽";
+            strongSelf.serverSummaryLabel.textColor = [UIColor systemOrangeColor];
+        } else {
+            strongSelf.serverSummaryLabel.text = @"提示：未屏蔽更新服务器链接（可直连）";
+            strongSelf.serverSummaryLabel.textColor = [UIColor systemOrangeColor];
+        }
+    }];
 }
 
 - (void)setBusy:(BOOL)busy {

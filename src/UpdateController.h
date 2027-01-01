@@ -14,6 +14,7 @@ typedef NS_ENUM(NSInteger, OTAUpdateState) {
 + (int)executeDisableUpdates:(NSMutableString *)logOut;
 + (int)executeRestoreUpdates:(NSMutableString *)logOut;
 + (int)executeClearUpdateInfo:(NSMutableString *)logOut;
++ (void)checkUpdateServersWithCompletion:(void (^)(NSString *mesuStatus, BOOL mesuBlocked, NSString *gdmfStatus, BOOL gdmfBlocked))completion;
 
 @end
 

@@ -686,4 +686,109 @@ static void clearSoftwareUpdateFollowUpBanner(NSMutableString *logOut) {
     return 0;
 }
 
+static BOOL isHostPresentInEtcHosts(NSString *host) {
+    NSString *content = [NSString stringWithContentsOfFile:@"/etc/hosts" encoding:NSUTF8StringEncoding error:nil];
+    if (content.length == 0) return NO;
+    NSArray<NSString *> *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    for (NSString *rawLine in lines) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (line.length == 0 || [line hasPrefix:@"#"]) continue;
+        NSRange hashRange = [line rangeOfString:@"#"];
+        if (hashRange.location != NSNotFound) {
+            line = [line substringToIndex:hashRange.location];
+        }
+        NSArray<NSString *> *tokens = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        for (NSString *tok in tokens) {
+            if ([tok caseInsensitiveCompare:host] == NSOrderedSame) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void probeUpdateHost(NSString *host, NSString *urlString, void (^completion)(NSString *statusText, BOOL blocked)) {
+    BOOL inHosts = isHostPresentInEtcHosts(host);
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 5.0;
+    cfg.timeoutIntervalForResource = 6.0;
+    cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalAndRemoteCacheData;
+
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
+    req.HTTPMethod = @"HEAD";
+    req.cachePolicy = NSURLRequestReloadIgnoringLocalAndRemoteCacheData;
+    req.timeoutInterval = 5.0;
+
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        [session finishTasksAndInvalidate];
+        if (error) {
+            NSString *reason = inHosts ? @"hosts屏蔽" : @"无法连接/已屏蔽";
+            if (!inHosts) {
+                switch (error.code) {
+                    case NSURLErrorCannotFindHost:
+                    case NSURLErrorDNSLookupFailed:
+                        reason = @"DNS已屏蔽/无法解析";
+                        break;
+                    case NSURLErrorCannotConnectToHost:
+                    case NSURLErrorNetworkConnectionLost:
+                        reason = @"连接被拒绝/已屏蔽";
+                        break;
+                    case NSURLErrorTimedOut:
+                        reason = @"连接超时/已屏蔽";
+                        break;
+                    case NSURLErrorSecureConnectionFailed:
+                    case NSURLErrorServerCertificateUntrusted:
+                    case NSURLErrorServerCertificateHasUnknownRoot:
+                        reason = @"TLS拦截/已屏蔽";
+                        break;
+                    default:
+                        reason = [NSString stringWithFormat:@"无法连接 (code=%ld)", (long)error.code];
+                        break;
+                }
+            }
+            completion([NSString stringWithFormat:@"已屏蔽 (%@)", reason], YES);
+        } else if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSInteger code = ((NSHTTPURLResponse *)response).statusCode;
+            if (code == 502 || code == 503 || code == 521) {
+                completion([NSString stringWithFormat:@"可能已屏蔽 (HTTP %ld)", (long)code], YES);
+            } else {
+                completion([NSString stringWithFormat:@"可连通 (HTTP %ld，未屏蔽)", (long)code], NO);
+            }
+        } else {
+            completion(@"可连通 (未屏蔽)", NO);
+        }
+    }];
+    [task resume];
+}
+
++ (void)checkUpdateServersWithCompletion:(void (^)(NSString *mesuStatus, BOOL mesuBlocked, NSString *gdmfStatus, BOOL gdmfBlocked))completion {
+    if (!completion) return;
+
+    dispatch_group_t group = dispatch_group_create();
+    __block NSString *mesuStatus = @"检测失败";
+    __block BOOL mesuBlocked = NO;
+    __block NSString *gdmfStatus = @"检测失败";
+    __block BOOL gdmfBlocked = NO;
+
+    dispatch_group_enter(group);
+    probeUpdateHost(@"mesu.apple.com", @"https://mesu.apple.com/assets/com_apple_MobileAsset_SoftwareUpdate/com_apple_MobileAsset_SoftwareUpdate.xml", ^(NSString *statusText, BOOL blocked) {
+        mesuStatus = statusText;
+        mesuBlocked = blocked;
+        dispatch_group_leave(group);
+    });
+
+    dispatch_group_enter(group);
+    probeUpdateHost(@"gdmf.apple.com", @"https://gdmf.apple.com/", ^(NSString *statusText, BOOL blocked) {
+        gdmfStatus = statusText;
+        gdmfBlocked = blocked;
+        dispatch_group_leave(group);
+    });
+
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        completion(mesuStatus, mesuBlocked, gdmfStatus, gdmfBlocked);
+    });
+}
+
 @end
