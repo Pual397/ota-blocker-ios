@@ -37,7 +37,7 @@ static void appendLog(NSMutableString *logOut, NSString *format, ...) {
     [logOut appendString:@"\n"];
 }
 
-static BOOL matchesTargetProcessName(const char *name) {
+static BOOL matchesTargetProcessName(const char *name, BOOL includeMobileAssetd) {
     if (!name || name[0] == '\0') return NO;
     static const char *kTargets[] = {
         "softwareupdateservicesd",
@@ -51,10 +51,13 @@ static BOOL matchesTargetProcessName(const char *name) {
             return YES;
         }
     }
+    if (includeMobileAssetd && strcmp(name, "mobileassetd") == 0) {
+        return YES;
+    }
     return NO;
 }
 
-static void killTargetProcesses(NSMutableString *logOut) {
+static void killTargetProcesses(NSMutableString *logOut, BOOL includeMobileAssetd) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t size = 0;
     if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) {
@@ -95,7 +98,7 @@ static void killTargetProcesses(NSMutableString *logOut) {
             baseName = procs[i].kp_proc.p_comm;
         }
 
-        if (matchesTargetProcessName(baseName)) {
+        if (matchesTargetProcessName(baseName, includeMobileAssetd)) {
             if (kill(pid, SIGKILL) == 0) {
                 appendLog(logOut, @"[OK] Killed %s (pid=%d)", baseName, pid);
                 killedCount++;
@@ -354,7 +357,7 @@ static int chownRecursive(const char *path, uid_t uid, gid_t gid, NSMutableStrin
     }
 
     appendLog(logOut, @"[1/7] Terminating OTA update daemons and Preferences...");
-    killTargetProcesses(logOut);
+    killTargetProcesses(logOut, NO);
 
     appendLog(logOut, @"[2/7] Clearing SF_IMMUTABLE flags on MobileAsset...");
     if (clearImmutableRecursive(kMobileAssetDir, logOut) != 0) {
@@ -436,6 +439,127 @@ static int chownRecursive(const char *path, uid_t uid, gid_t gid, NSMutableStrin
     }
 
     appendLog(logOut, @"[DONE] Updates restored successfully.");
+    return 0;
+}
+
+static void clearCFPrefsDomain(CFStringRef domain, CFStringRef user, NSMutableString *logOut) {
+    CFArrayRef keys = CFPreferencesCopyKeyList(domain, user, kCFPreferencesAnyHost);
+    if (keys) {
+        CFIndex count = CFArrayGetCount(keys);
+        if (count > 0) {
+            CFPreferencesSetMultiple(NULL, keys, domain, user, kCFPreferencesAnyHost);
+            CFPreferencesSynchronize(domain, user, kCFPreferencesAnyHost);
+            appendLog(logOut, @"[OK] Cleared %ld preference keys in %@ (%@)", (long)count, (__bridge NSString *)domain, (__bridge NSString *)user);
+        }
+        CFRelease(keys);
+    }
+}
+
++ (int)executeClearUpdateInfo:(NSMutableString *)logOut {
+    if (geteuid() != 0) {
+        appendLog(logOut, @"[ERR] Root privileges required (euid=%u). Install via TrollStore or jailbreak.", (unsigned int)geteuid());
+        return 1;
+    }
+
+    struct stat preSt;
+    BOOL wasLocked = (lstat(kAssetsV2Dir, &preSt) == 0 && (preSt.st_flags & SF_IMMUTABLE) != 0);
+    appendLog(logOut, @"[INFO] Current AssetsV2 lock state: %@", wasLocked ? @"LOCKED (will preserve)" : @"UNLOCKED");
+
+    appendLog(logOut, @"[1/4] Terminating update daemons, mobileassetd, and Preferences...");
+    killTargetProcesses(logOut, YES);
+
+    appendLog(logOut, @"[2/4] Clearing software update preferences and Settings badge...");
+    // Clear Settings red badge keys only (preserve all other user Settings preferences)
+    CFPreferencesSetValue(CFSTR("kBadgedForSoftwareUpdateKey"), NULL, CFSTR("com.apple.Preferences"), CFSTR("mobile"), kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("kBadgedForSoftwareUpdateJumpOnceKey"), NULL, CFSTR("com.apple.Preferences"), CFSTR("mobile"), kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(CFSTR("com.apple.Preferences"), CFSTR("mobile"), kCFPreferencesAnyHost);
+
+    // Clear softwareupdateservicesd preferences in cfprefsd
+    clearCFPrefsDomain(CFSTR("com.apple.softwareupdateservicesd"), CFSTR("mobile"), logOut);
+    clearCFPrefsDomain(CFSTR("com.apple.softwareupdateservicesd"), CFSTR("root"), logOut);
+    clearCFPrefsDomain(CFSTR("com.apple.softwareupdateservicesd"), kCFPreferencesAnyUser, logOut);
+
+    // Also remove softwareupdateservicesd plist files on disk
+    static const char *kPlistPaths[] = {
+        "/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist",
+        "/var/root/Library/Preferences/com.apple.softwareupdateservicesd.plist",
+        "/var/Preferences/com.apple.softwareupdateservicesd.plist",
+    };
+    for (size_t i = 0; i < sizeof(kPlistPaths) / sizeof(kPlistPaths[0]); i++) {
+        if (unlink(kPlistPaths[i]) == 0) {
+            appendLog(logOut, @"[OK] Removed %s", kPlistPaths[i]);
+        } else if (errno != ENOENT) {
+            appendLog(logOut, @"[WARN] Could not remove %s: %s", kPlistPaths[i], strerror(errno));
+        }
+    }
+
+    appendLog(logOut, @"[3/4] Clearing cached OTA descriptors and assets...");
+    static const char *kCacheDirs[] = {
+        "/var/mobile/Library/Caches/com.apple.softwareupdateservicesd",
+        "/var/mobile/Library/SoftwareUpdate",
+        "/var/mobile/Library/MobileSoftwareUpdate",
+        "/var/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdate",
+        "/var/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdateDocumentation",
+        "/var/MobileAsset/AssetsV2/com_apple_MobileAsset_MacSoftwareUpdate",
+        "/var/MobileAsset/Assets/com_apple_MobileAsset_SoftwareUpdate",
+        "/var/MobileAsset/Assets/com_apple_MobileAsset_SoftwareUpdateDocumentation",
+        "/var/mobile/Library/AssetsV2/com_apple_MobileAsset_SoftwareUpdate",
+        "/var/mobile/Library/AssetsV2/com_apple_MobileAsset_SoftwareUpdateDocumentation",
+        "/var/MobileSoftwareUpdate/SoftwareUpdate",
+    };
+    int cleanedDirs = 0;
+    for (size_t i = 0; i < sizeof(kCacheDirs) / sizeof(kCacheDirs[0]); i++) {
+        struct stat st;
+        if (lstat(kCacheDirs[i], &st) == 0) {
+            if (removeRecursive(kCacheDirs[i], logOut) == 0) {
+                appendLog(logOut, @"[OK] Cleared %s", kCacheDirs[i]);
+                cleanedDirs++;
+            }
+        }
+    }
+    if (cleanedDirs == 0) {
+        appendLog(logOut, @"[INFO] No extra OTA cache directories found");
+    }
+
+    appendLog(logOut, @"[4/4] Cleaning MobileSoftwareUpdate AssetsV2...");
+    if (clearImmutableRecursive(kMobileAssetDir, logOut) != 0) {
+        return 2;
+    }
+    if (removeRecursive(kAssetsV2Dir, logOut) != 0) {
+        return 3;
+    }
+    if (mkdirP(kAssetsV2Dir, 0755, logOut) != 0) {
+        return 4;
+    }
+    if (chmodRecursive(kAssetsV2Dir, 0777, logOut) != 0) {
+        return 5;
+    }
+
+    uid_t mobileUid = 501;
+    gid_t mobileGid = 501;
+    struct passwd *pw = getpwnam("mobile");
+    if (pw) {
+        mobileUid = pw->pw_uid;
+        mobileGid = pw->pw_gid;
+    }
+    struct group *gr = getgrnam("mobile");
+    if (gr) {
+        mobileGid = gr->gr_gid;
+    }
+    if (chownRecursive(kAssetsV2Dir, mobileUid, mobileGid, logOut) != 0) {
+        return 6;
+    }
+
+    if (wasLocked) {
+        struct stat postSt;
+        if (lstat(kAssetsV2Dir, &postSt) != 0 || chflags(kAssetsV2Dir, postSt.st_flags | SF_IMMUTABLE) != 0) {
+            appendLog(logOut, @"[ERR] Failed to restore SF_IMMUTABLE lock on AssetsV2: %s", strerror(errno));
+            return 7;
+        }
+        appendLog(logOut, @"[OK] Preserved SF_IMMUTABLE lock on AssetsV2");
+    }
+
+    appendLog(logOut, @"[DONE] Cached update info cleared successfully.");
     return 0;
 }
 

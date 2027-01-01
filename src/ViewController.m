@@ -22,6 +22,14 @@
     self.title = @"OTA Blocker";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
 
+    UIImage *trashIcon = [UIImage systemImageNamed:@"trash"];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithImage:trashIcon
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(onClearUpdateInfoTapped)];
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"清除已查询的系统更新信息";
+
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                              target:self
@@ -173,6 +181,8 @@
 - (void)setBusy:(BOOL)busy {
     self.disableButton.enabled = !busy;
     self.restoreButton.enabled = !busy;
+    self.navigationItem.leftBarButtonItem.enabled = !busy;
+    self.navigationItem.rightBarButtonItem.enabled = !busy;
     self.disableButton.alpha = busy ? 0.5 : 1.0;
     self.restoreButton.alpha = busy ? 0.5 : 1.0;
     if (busy) {
@@ -227,6 +237,24 @@
 
 - (void)onRestoreTapped {
     [self runRootAction:@"restore" title:@"恢复系统更新"];
+}
+
+- (void)onClearUpdateInfoTapped {
+    UIAlertController *confirm = [UIAlertController
+        alertControllerWithTitle:@"清除系统更新信息"
+                         message:@"将清除「设置 → 通用 → 软件更新」已查询到的新系统信息、更新缓存与红点提示。\n\n• 不会影响其他系统设置\n• 若当前已禁止更新，清理后将自动保持禁止状态\n• 执行期间会自动关闭「设置」应用"
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [confirm addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                style:UIAlertActionStyleCancel
+                                              handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:@"确认清除"
+                                                style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction * _Nonnull action) {
+        [weakSelf runRootAction:@"clear-cache" title:@"清除系统更新信息"];
+    }]];
+    [self presentViewController:confirm animated:YES completion:nil];
 }
 
 @end

@@ -13,6 +13,7 @@ typedef NS_ENUM(NSInteger, OTAUpdateState) {
 + (OTAUpdateState)currentUpdateState:(NSString * _Nullable * _Nullable)detailOut;
 + (int)executeDisableUpdates:(NSMutableString *)logOut;
 + (int)executeRestoreUpdates:(NSMutableString *)logOut;
++ (int)executeClearUpdateInfo:(NSMutableString *)logOut;
 
 @end
 

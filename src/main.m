@@ -18,6 +18,8 @@ int main(int argc, char *argv[]) {
                 rc = [UpdateController executeDisableUpdates:log];
             } else if (strcmp(argv[2], "restore") == 0) {
                 rc = [UpdateController executeRestoreUpdates:log];
+            } else if (strcmp(argv[2], "clear-cache") == 0) {
+                rc = [UpdateController executeClearUpdateInfo:log];
             } else {
                 [log appendFormat:@"[ERR] Unknown action: %s\n", argv[2]];
                 rc = 2;
