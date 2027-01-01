@@ -457,7 +457,12 @@ static void clearCFPrefsDomain(CFStringRef domain, CFStringRef user, NSMutableSt
 }
 
 static void disableAutoUpdatePreferences(uid_t mobileUid, gid_t mobileGid, NSMutableString *logOut) {
+    NSArray<NSString *> *trueKeys = @[
+        @"SUDisableAutoDownload",
+    ];
+
     NSArray<NSString *> *falseKeys = @[
+        @"AutoDownload",
         @"SUAutomaticDownloadEnabled",
         @"SUAutomaticUpdateV2Enabled",
         @"SUAutoUpdateEnabled",
@@ -475,6 +480,13 @@ static void disableAutoUpdatePreferences(uid_t mobileUid, gid_t mobileGid, NSMut
 
     CFStringRef domain = CFSTR("com.apple.softwareupdateservicesd");
     NSMutableDictionary *plistDict = [NSMutableDictionary dictionary];
+    for (NSString *key in trueKeys) {
+        CFStringRef cfKey = (__bridge CFStringRef)key;
+        CFPreferencesSetValue(cfKey, kCFBooleanTrue, domain, CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(cfKey, kCFBooleanTrue, domain, CFSTR("root"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(cfKey, kCFBooleanTrue, domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+        plistDict[key] = @YES;
+    }
     for (NSString *key in falseKeys) {
         CFStringRef cfKey = (__bridge CFStringRef)key;
         CFPreferencesSetValue(cfKey, kCFBooleanFalse, domain, CFSTR("mobile"), kCFPreferencesAnyHost);
@@ -516,17 +528,19 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
     }
 
     // Inspect columns in 'items' table dynamically for iOS version compatibility
-    NSMutableArray<NSString *> *matchCols = [NSMutableArray array];
+    NSMutableArray<NSString *> *idCols = [NSMutableArray array];
     BOOL hasIdCol = NO;
+    BOOL hasTitleCol = NO;
     sqlite3_stmt *pragmaStmt = NULL;
     if (sqlite3_prepare_v2(db, "PRAGMA table_info(items);", -1, &pragmaStmt, NULL) == SQLITE_OK) {
-        NSSet<NSString *> *candidateCols = [NSSet setWithArray:@[
+        NSSet<NSString *> *candidateIdCols = [NSSet setWithArray:@[
             @"client_identifier",
             @"uuid",
             @"unique_identifier",
             @"group_identifier",
             @"bundle_icon_name",
             @"target_bundle_identifier",
+            @"domain_identifier",
         ]];
         while (sqlite3_step(pragmaStmt) == SQLITE_ROW) {
             const unsigned char *colName = sqlite3_column_text(pragmaStmt, 1);
@@ -535,24 +549,54 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
             if ([name isEqualToString:@"id"]) {
                 hasIdCol = YES;
             }
-            if ([candidateCols containsObject:name]) {
-                [matchCols addObject:name];
+            if ([name isEqualToString:@"title"]) {
+                hasTitleCol = YES;
+            }
+            if ([candidateIdCols containsObject:name]) {
+                [idCols addObject:name];
             }
         }
         sqlite3_finalize(pragmaStmt);
     }
 
-    if (matchCols.count == 0) {
+    if (idCols.count == 0 && !hasTitleCol) {
         appendLog(logOut, @"[WARN] CoreFollowUp items table schema unrecognized");
         sqlite3_close(db);
         return;
     }
 
     NSMutableArray<NSString *> *clauses = [NSMutableArray array];
-    for (NSString *col in matchCols) {
+    for (NSString *col in idCols) {
         [clauses addObject:[NSString stringWithFormat:@"LOWER(IFNULL(%@, '')) LIKE '%%softwareupdate%%'", col]];
+        [clauses addObject:[NSString stringWithFormat:@"LOWER(IFNULL(%@, '')) LIKE '%%com.apple.su.%%'", col]];
+        [clauses addObject:[NSString stringWithFormat:@"LOWER(IFNULL(%@, '')) LIKE '%%com.apple.sus%%'", col]];
+        [clauses addObject:[NSString stringWithFormat:@"LOWER(IFNULL(%@, '')) LIKE '%%osupdate%%'", col]];
+        [clauses addObject:[NSString stringWithFormat:@"LOWER(IFNULL(%@, '')) LIKE '%%software_update%%'", col]];
+    }
+    if (hasTitleCol) {
+        [clauses addObject:@"IFNULL(title, '') LIKE '更新到%'"];
+        [clauses addObject:@"IFNULL(title, '') LIKE '升级到%'"];
+        [clauses addObject:@"LOWER(IFNULL(title, '')) LIKE 'software update%'"];
+        [clauses addObject:@"LOWER(IFNULL(title, '')) LIKE 'update to ios%'"];
+        [clauses addObject:@"LOWER(IFNULL(title, '')) LIKE 'ios % update%'"];
     }
     NSString *whereClause = [clauses componentsJoinedByString:@" OR "];
+
+    // Log matched items before deletion for transparency
+    if (hasTitleCol && idCols.count > 0) {
+        NSString *selSql = [NSString stringWithFormat:@"SELECT %@, title FROM items WHERE %@;", idCols[0], whereClause];
+        sqlite3_stmt *selStmt = NULL;
+        if (sqlite3_prepare_v2(db, selSql.UTF8String, -1, &selStmt, NULL) == SQLITE_OK) {
+            while (sqlite3_step(selStmt) == SQLITE_ROW) {
+                const unsigned char *c0 = sqlite3_column_text(selStmt, 0);
+                const unsigned char *c1 = sqlite3_column_text(selStmt, 1);
+                appendLog(logOut, @"[INFO] Matched FollowUp: %s | %s",
+                          c0 ? (const char *)c0 : "(null)",
+                          c1 ? (const char *)c1 : "(null)");
+            }
+            sqlite3_finalize(selStmt);
+        }
+    }
 
     if (hasIdCol) {
         NSString *delActions = [NSString stringWithFormat:@"DELETE FROM actions WHERE item_id IN (SELECT id FROM items WHERE %@);", whereClause];
@@ -570,6 +614,22 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
     } else {
         appendLog(logOut, @"[WARN] CoreFollowUp delete failed: %s", errMsg ? errMsg : "unknown");
         if (errMsg) sqlite3_free(errMsg);
+    }
+
+    // If 0 removed, log remaining FollowUp identifiers/titles to aid troubleshooting
+    if (sqlite3_changes(db) == 0 && hasTitleCol && idCols.count > 0) {
+        NSString *remSql = [NSString stringWithFormat:@"SELECT %@, title FROM items LIMIT 10;", idCols[0]];
+        sqlite3_stmt *remStmt = NULL;
+        if (sqlite3_prepare_v2(db, remSql.UTF8String, -1, &remStmt, NULL) == SQLITE_OK) {
+            while (sqlite3_step(remStmt) == SQLITE_ROW) {
+                const unsigned char *c0 = sqlite3_column_text(remStmt, 0);
+                const unsigned char *c1 = sqlite3_column_text(remStmt, 1);
+                appendLog(logOut, @"[DEBUG] Remaining FollowUp: %s | %s",
+                          c0 ? (const char *)c0 : "(null)",
+                          c1 ? (const char *)c1 : "(null)");
+            }
+            sqlite3_finalize(remStmt);
+        }
     }
 
     sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
@@ -643,6 +703,8 @@ static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, N
 
     appendLog(logOut, @"[3/5] Removing Settings home page FollowUp update banner...");
     clearSoftwareUpdateFollowUpItems(mobileUid, mobileGid, logOut);
+    // Restart followupd/Preferences after DB update so Settings immediately reflects changes
+    killTargetProcesses(logOut, YES);
 
     appendLog(logOut, @"[4/5] Clearing cached OTA descriptors and assets...");
     static const char *kCacheDirs[] = {
