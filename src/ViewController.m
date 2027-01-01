@@ -242,7 +242,7 @@
 - (void)onClearUpdateInfoTapped {
     UIAlertController *confirm = [UIAlertController
         alertControllerWithTitle:@"清除系统更新信息"
-                         message:@"将清除「设置 → 通用 → 软件更新」已查询到的新系统信息、更新缓存与红点提示。\n\n• 不会影响其他系统设置\n• 若当前已禁止更新，清理后将自动保持禁止状态\n• 执行期间会自动关闭「设置」应用"
+                         message:@"将清除「设置 → 通用 → 软件更新」已查询到的新系统信息、更新缓存、红点提示，以及设置首页 iCloud 下方的“更新到...”横幅提示。\n\n• 自动更新开关将保持全部关闭\n• 若当前已禁止更新，清理后将自动保持禁止状态\n• 执行期间会自动关闭「设置」应用"
                   preferredStyle:UIAlertControllerStyleAlert];
 
     [confirm addAction:[UIAlertAction actionWithTitle:@"取消"

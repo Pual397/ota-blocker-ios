@@ -6,6 +6,7 @@
 #import <grp.h>
 #import <pwd.h>
 #import <signal.h>
+#import <sqlite3.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
@@ -51,7 +52,7 @@ static BOOL matchesTargetProcessName(const char *name, BOOL includeMobileAssetd)
             return YES;
         }
     }
-    if (includeMobileAssetd && strcmp(name, "mobileassetd") == 0) {
+    if (includeMobileAssetd && (strcmp(name, "mobileassetd") == 0 || strcmp(name, "followupd") == 0)) {
         return YES;
     }
     return NO;
@@ -455,31 +456,175 @@ static void clearCFPrefsDomain(CFStringRef domain, CFStringRef user, NSMutableSt
     }
 }
 
+static void disableAutoUpdatePreferences(uid_t mobileUid, gid_t mobileGid, NSMutableString *logOut) {
+    NSArray<NSString *> *falseKeys = @[
+        @"SUAutomaticDownloadEnabled",
+        @"SUAutomaticUpdateV2Enabled",
+        @"SUAutoUpdateEnabled",
+        @"SUAutoDownload",
+        @"SUAutoInstallSystemDataFiles",
+        @"SUAutoInstallSecurityResponse",
+        @"SUAutoInstallSystemDataFilesAndSecurityUpdates",
+        @"AutoInstallSystemDataFiles",
+        @"AutoInstallSecurityResponse",
+        @"AutomaticUpdateV2Enabled",
+        @"PreviousUserSpecifiedAutomaticUpdateV2Enabled",
+        @"PreviousUserSpecifiedAutoInstallSecurityResponse",
+        @"PreviousUserSpecifiedAutoInstallSystemDataFiles",
+    ];
+
+    CFStringRef domain = CFSTR("com.apple.softwareupdateservicesd");
+    NSMutableDictionary *plistDict = [NSMutableDictionary dictionary];
+    for (NSString *key in falseKeys) {
+        CFStringRef cfKey = (__bridge CFStringRef)key;
+        CFPreferencesSetValue(cfKey, kCFBooleanFalse, domain, CFSTR("mobile"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(cfKey, kCFBooleanFalse, domain, CFSTR("root"), kCFPreferencesAnyHost);
+        CFPreferencesSetValue(cfKey, kCFBooleanFalse, domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+        plistDict[key] = @NO;
+    }
+    CFPreferencesSynchronize(domain, CFSTR("mobile"), kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(domain, CFSTR("root"), kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+
+    // Ensure on-disk plist for mobile user has explicit false values and proper ownership
+    NSString *mobilePlistPath = @"/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist";
+    NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:plistDict
+                                                                   format:NSPropertyListBinaryFormat_v1_0
+                                                                  options:0
+                                                                    error:nil];
+    if (plistData && [plistData writeToFile:mobilePlistPath atomically:YES]) {
+        chmod(mobilePlistPath.fileSystemRepresentation, 0600);
+        chown(mobilePlistPath.fileSystemRepresentation, mobileUid, mobileGid);
+    }
+
+    appendLog(logOut, @"[OK] Automatic updates & security responses set to OFF");
+}
+
+static void clearSoftwareUpdateFollowUpItems(uid_t mobileUid, gid_t mobileGid, NSMutableString *logOut) {
+    const char *dbPath = "/var/mobile/Library/CoreFollowUp/items.db";
+    struct stat st;
+    if (lstat(dbPath, &st) != 0) {
+        appendLog(logOut, @"[INFO] CoreFollowUp database not found (skipped)");
+        return;
+    }
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        appendLog(logOut, @"[WARN] Failed to open CoreFollowUp DB: %s", db ? sqlite3_errmsg(db) : "unknown");
+        if (db) sqlite3_close(db);
+        return;
+    }
+
+    // Inspect columns in 'items' table dynamically for iOS version compatibility
+    NSMutableArray<NSString *> *matchCols = [NSMutableArray array];
+    BOOL hasIdCol = NO;
+    sqlite3_stmt *pragmaStmt = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(items);", -1, &pragmaStmt, NULL) == SQLITE_OK) {
+        NSSet<NSString *> *candidateCols = [NSSet setWithArray:@[
+            @"client_identifier",
+            @"uuid",
+            @"unique_identifier",
+            @"group_identifier",
+            @"bundle_icon_name",
+            @"target_bundle_identifier",
+        ]];
+        while (sqlite3_step(pragmaStmt) == SQLITE_ROW) {
+            const unsigned char *colName = sqlite3_column_text(pragmaStmt, 1);
+            if (!colName) continue;
+            NSString *name = [NSString stringWithUTF8String:(const char *)colName];
+            if ([name isEqualToString:@"id"]) {
+                hasIdCol = YES;
+            }
+            if ([candidateCols containsObject:name]) {
+                [matchCols addObject:name];
+            }
+        }
+        sqlite3_finalize(pragmaStmt);
+    }
+
+    if (matchCols.count == 0) {
+        appendLog(logOut, @"[WARN] CoreFollowUp items table schema unrecognized");
+        sqlite3_close(db);
+        return;
+    }
+
+    NSMutableArray<NSString *> *clauses = [NSMutableArray array];
+    for (NSString *col in matchCols) {
+        [clauses addObject:[NSString stringWithFormat:@"LOWER(IFNULL(%@, '')) LIKE '%%softwareupdate%%'", col]];
+    }
+    NSString *whereClause = [clauses componentsJoinedByString:@" OR "];
+
+    if (hasIdCol) {
+        NSString *delActions = [NSString stringWithFormat:@"DELETE FROM actions WHERE item_id IN (SELECT id FROM items WHERE %@);", whereClause];
+        sqlite3_exec(db, delActions.UTF8String, NULL, NULL, NULL);
+
+        NSString *delNotifs = [NSString stringWithFormat:@"DELETE FROM notifications WHERE item_id IN (SELECT id FROM items WHERE %@);", whereClause];
+        sqlite3_exec(db, delNotifs.UTF8String, NULL, NULL, NULL);
+    }
+
+    NSString *delItems = [NSString stringWithFormat:@"DELETE FROM items WHERE %@;", whereClause];
+    char *errMsg = NULL;
+    if (sqlite3_exec(db, delItems.UTF8String, NULL, NULL, &errMsg) == SQLITE_OK) {
+        int removed = sqlite3_changes(db);
+        appendLog(logOut, @"[OK] Removed %d Software Update FollowUp banner item(s)", removed);
+    } else {
+        appendLog(logOut, @"[WARN] CoreFollowUp delete failed: %s", errMsg ? errMsg : "unknown");
+        if (errMsg) sqlite3_free(errMsg);
+    }
+
+    sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+    sqlite3_close(db);
+
+    // Ensure mobile:mobile ownership on DB and WAL/SHM files so followupd can write cleanly
+    const char *dbFiles[] = {
+        "/var/mobile/Library/CoreFollowUp/items.db",
+        "/var/mobile/Library/CoreFollowUp/items.db-wal",
+        "/var/mobile/Library/CoreFollowUp/items.db-shm",
+    };
+    for (size_t i = 0; i < sizeof(dbFiles) / sizeof(dbFiles[0]); i++) {
+        if (lstat(dbFiles[i], &st) == 0) {
+            chown(dbFiles[i], mobileUid, mobileGid);
+        }
+    }
+}
+
 + (int)executeClearUpdateInfo:(NSMutableString *)logOut {
     if (geteuid() != 0) {
         appendLog(logOut, @"[ERR] Root privileges required (euid=%u). Install via TrollStore or jailbreak.", (unsigned int)geteuid());
         return 1;
     }
 
+    uid_t mobileUid = 501;
+    gid_t mobileGid = 501;
+    struct passwd *pw = getpwnam("mobile");
+    if (pw) {
+        mobileUid = pw->pw_uid;
+        mobileGid = pw->pw_gid;
+    }
+    struct group *gr = getgrnam("mobile");
+    if (gr) {
+        mobileGid = gr->gr_gid;
+    }
+
     struct stat preSt;
     BOOL wasLocked = (lstat(kAssetsV2Dir, &preSt) == 0 && (preSt.st_flags & SF_IMMUTABLE) != 0);
     appendLog(logOut, @"[INFO] Current AssetsV2 lock state: %@", wasLocked ? @"LOCKED (will preserve)" : @"UNLOCKED");
 
-    appendLog(logOut, @"[1/4] Terminating update daemons, mobileassetd, and Preferences...");
+    appendLog(logOut, @"[1/5] Terminating update daemons, mobileassetd, followupd, and Preferences...");
     killTargetProcesses(logOut, YES);
 
-    appendLog(logOut, @"[2/4] Clearing software update preferences and Settings badge...");
+    appendLog(logOut, @"[2/5] Clearing software update preferences, badge, and keeping Auto-Update OFF...");
     // Clear Settings red badge keys only (preserve all other user Settings preferences)
     CFPreferencesSetValue(CFSTR("kBadgedForSoftwareUpdateKey"), NULL, CFSTR("com.apple.Preferences"), CFSTR("mobile"), kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("kBadgedForSoftwareUpdateJumpOnceKey"), NULL, CFSTR("com.apple.Preferences"), CFSTR("mobile"), kCFPreferencesAnyHost);
     CFPreferencesSynchronize(CFSTR("com.apple.Preferences"), CFSTR("mobile"), kCFPreferencesAnyHost);
 
-    // Clear softwareupdateservicesd preferences in cfprefsd
+    // Clear softwareupdateservicesd cached scan/descriptor keys
     clearCFPrefsDomain(CFSTR("com.apple.softwareupdateservicesd"), CFSTR("mobile"), logOut);
     clearCFPrefsDomain(CFSTR("com.apple.softwareupdateservicesd"), CFSTR("root"), logOut);
     clearCFPrefsDomain(CFSTR("com.apple.softwareupdateservicesd"), kCFPreferencesAnyUser, logOut);
 
-    // Also remove softwareupdateservicesd plist files on disk
+    // Remove old softwareupdateservicesd plist files before writing clean OFF defaults
     static const char *kPlistPaths[] = {
         "/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist",
         "/var/root/Library/Preferences/com.apple.softwareupdateservicesd.plist",
@@ -493,7 +638,13 @@ static void clearCFPrefsDomain(CFStringRef domain, CFStringRef user, NSMutableSt
         }
     }
 
-    appendLog(logOut, @"[3/4] Clearing cached OTA descriptors and assets...");
+    // Explicitly set all Automatic Update & Security Response toggles to OFF
+    disableAutoUpdatePreferences(mobileUid, mobileGid, logOut);
+
+    appendLog(logOut, @"[3/5] Removing Settings home page FollowUp update banner...");
+    clearSoftwareUpdateFollowUpItems(mobileUid, mobileGid, logOut);
+
+    appendLog(logOut, @"[4/5] Clearing cached OTA descriptors and assets...");
     static const char *kCacheDirs[] = {
         "/var/mobile/Library/Caches/com.apple.softwareupdateservicesd",
         "/var/mobile/Library/SoftwareUpdate",
@@ -521,7 +672,7 @@ static void clearCFPrefsDomain(CFStringRef domain, CFStringRef user, NSMutableSt
         appendLog(logOut, @"[INFO] No extra OTA cache directories found");
     }
 
-    appendLog(logOut, @"[4/4] Cleaning MobileSoftwareUpdate AssetsV2...");
+    appendLog(logOut, @"[5/5] Cleaning MobileSoftwareUpdate AssetsV2...");
     if (clearImmutableRecursive(kMobileAssetDir, logOut) != 0) {
         return 2;
     }
@@ -533,18 +684,6 @@ static void clearCFPrefsDomain(CFStringRef domain, CFStringRef user, NSMutableSt
     }
     if (chmodRecursive(kAssetsV2Dir, 0777, logOut) != 0) {
         return 5;
-    }
-
-    uid_t mobileUid = 501;
-    gid_t mobileGid = 501;
-    struct passwd *pw = getpwnam("mobile");
-    if (pw) {
-        mobileUid = pw->pw_uid;
-        mobileGid = pw->pw_gid;
-    }
-    struct group *gr = getgrnam("mobile");
-    if (gr) {
-        mobileGid = gr->gr_gid;
     }
     if (chownRecursive(kAssetsV2Dir, mobileUid, mobileGid, logOut) != 0) {
         return 6;
