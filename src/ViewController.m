@@ -10,9 +10,12 @@
 @property (nonatomic, strong) UILabel *statusDetailLabel;
 @property (nonatomic, strong) UILabel *serverStatusLabel;
 @property (nonatomic, strong) UILabel *serverSummaryLabel;
+@property (nonatomic, copy) NSString *serverSummaryBaseText;
+@property (nonatomic, assign) BOOL serverDetailsExpanded;
 @property (nonatomic, strong) UIButton *disableButton;
 @property (nonatomic, strong) UIButton *restoreButton;
 @property (nonatomic, strong) UITextView *logTextView;
+@property (nonatomic, strong) UIButton *copyLogButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 
 @end
@@ -76,21 +79,34 @@
     divider.backgroundColor = [UIColor separatorColor];
     [self.statusCard addSubview:divider];
 
-    self.serverStatusLabel = [[UILabel alloc] init];
-    self.serverStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.serverStatusLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
-    self.serverStatusLabel.textColor = [UIColor secondaryLabelColor];
-    self.serverStatusLabel.numberOfLines = 0;
-    self.serverStatusLabel.text = @"mesu.apple.com: 检测中...\ngdmf.apple.com: 检测中...";
-    [self.statusCard addSubview:self.serverStatusLabel];
+    UIStackView *serverStack = [[UIStackView alloc] init];
+    serverStack.translatesAutoresizingMaskIntoConstraints = NO;
+    serverStack.axis = UILayoutConstraintAxisVertical;
+    serverStack.spacing = 6.0;
+    [self.statusCard addSubview:serverStack];
+
+    self.serverSummaryBaseText = @"更新服务器连通性：正在检测...";
+    self.serverDetailsExpanded = NO;
 
     self.serverSummaryLabel = [[UILabel alloc] init];
     self.serverSummaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.serverSummaryLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
     self.serverSummaryLabel.textColor = [UIColor secondaryLabelColor];
     self.serverSummaryLabel.numberOfLines = 0;
-    self.serverSummaryLabel.text = @"更新服务器连通性：正在检测...";
-    [self.statusCard addSubview:self.serverSummaryLabel];
+    self.serverSummaryLabel.userInteractionEnabled = YES;
+    self.serverSummaryLabel.text = [NSString stringWithFormat:@"%@ ▸", self.serverSummaryBaseText];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleServerDetails)];
+    [self.serverSummaryLabel addGestureRecognizer:tap];
+    [serverStack addArrangedSubview:self.serverSummaryLabel];
+
+    self.serverStatusLabel = [[UILabel alloc] init];
+    self.serverStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.serverStatusLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
+    self.serverStatusLabel.textColor = [UIColor secondaryLabelColor];
+    self.serverStatusLabel.numberOfLines = 0;
+    self.serverStatusLabel.text = @"mesu.apple.com: 检测中...\ngdmf.apple.com: 检测中...";
+    self.serverStatusLabel.hidden = YES;
+    [serverStack addArrangedSubview:self.serverStatusLabel];
 
     // Disable Button
     self.disableButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -128,6 +144,15 @@
     logHeader.textColor = [UIColor secondaryLabelColor];
     [self.view addSubview:logHeader];
 
+    self.copyLogButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.copyLogButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.copyLogButton setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
+    [self.copyLogButton setTitle:@" 复制" forState:UIControlStateNormal];
+    self.copyLogButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    self.copyLogButton.tintColor = [UIColor systemBlueColor];
+    [self.copyLogButton addTarget:self action:@selector(onCopyLogTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.copyLogButton];
+
     self.logTextView = [[UITextView alloc] init];
     self.logTextView.translatesAutoresizingMaskIntoConstraints = NO;
     self.logTextView.editable = NO;
@@ -162,14 +187,10 @@
         [divider.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
         [divider.heightAnchor constraintEqualToConstant:0.5],
 
-        [self.serverSummaryLabel.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:10.0],
-        [self.serverSummaryLabel.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
-        [self.serverSummaryLabel.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
-
-        [self.serverStatusLabel.topAnchor constraintEqualToAnchor:self.serverSummaryLabel.bottomAnchor constant:6.0],
-        [self.serverStatusLabel.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
-        [self.serverStatusLabel.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
-        [self.serverStatusLabel.bottomAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:-16.0],
+        [serverStack.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:10.0],
+        [serverStack.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:16.0],
+        [serverStack.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-16.0],
+        [serverStack.bottomAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:-16.0],
 
         [self.disableButton.topAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:20.0],
         [self.disableButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
@@ -184,8 +205,11 @@
         [logHeader.topAnchor constraintEqualToAnchor:self.restoreButton.bottomAnchor constant:24.0],
         [logHeader.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24.0],
 
+        [self.copyLogButton.centerYAnchor constraintEqualToAnchor:logHeader.centerYAnchor],
+        [self.copyLogButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24.0],
+
         [self.spinner.centerYAnchor constraintEqualToAnchor:logHeader.centerYAnchor],
-        [self.spinner.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24.0],
+        [self.spinner.trailingAnchor constraintEqualToAnchor:self.copyLogButton.leadingAnchor constant:-10.0],
 
         [self.logTextView.topAnchor constraintEqualToAnchor:logHeader.bottomAnchor constant:8.0],
         [self.logTextView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
@@ -215,9 +239,24 @@
     [self refreshServerConnectivity];
 }
 
+- (void)updateServerSummaryDisplay {
+    NSString *arrow = self.serverDetailsExpanded ? @"▾" : @"▸";
+    self.serverSummaryLabel.text = [NSString stringWithFormat:@"%@ %@", self.serverSummaryBaseText ?: @"", arrow];
+}
+
+- (void)toggleServerDetails {
+    self.serverDetailsExpanded = !self.serverDetailsExpanded;
+    [self updateServerSummaryDisplay];
+    [UIView animateWithDuration:0.2 animations:^{
+        self.serverStatusLabel.hidden = !self.serverDetailsExpanded;
+        [self.view layoutIfNeeded];
+    }];
+}
+
 - (void)refreshServerConnectivity {
-    self.serverSummaryLabel.text = @"更新服务器连通性：正在检测...";
+    self.serverSummaryBaseText = @"更新服务器连通性：正在检测...";
     self.serverSummaryLabel.textColor = [UIColor secondaryLabelColor];
+    [self updateServerSummaryDisplay];
     self.serverStatusLabel.text = @"mesu.apple.com: 检测中...\ngdmf.apple.com: 检测中...";
 
     __weak typeof(self) weakSelf = self;
@@ -227,15 +266,16 @@
 
         strongSelf.serverStatusLabel.text = [NSString stringWithFormat:@"mesu.apple.com: %@\ngdmf.apple.com: %@", mesuStatus, gdmfStatus];
         if (mesuBlocked && gdmfBlocked) {
-            strongSelf.serverSummaryLabel.text = @"提示：设备已屏蔽更新服务器链接";
+            strongSelf.serverSummaryBaseText = @"提示：设备已屏蔽更新服务器链接";
             strongSelf.serverSummaryLabel.textColor = [UIColor systemGreenColor];
         } else if (mesuBlocked || gdmfBlocked) {
-            strongSelf.serverSummaryLabel.text = @"提示：仅部分更新服务器已屏蔽";
+            strongSelf.serverSummaryBaseText = @"提示：仅部分更新服务器已屏蔽";
             strongSelf.serverSummaryLabel.textColor = [UIColor systemOrangeColor];
         } else {
-            strongSelf.serverSummaryLabel.text = @"提示：未屏蔽更新服务器链接（可直连）";
+            strongSelf.serverSummaryBaseText = @"提示：未屏蔽更新服务器链接（可直连）";
             strongSelf.serverSummaryLabel.textColor = [UIColor systemOrangeColor];
         }
+        [strongSelf updateServerSummaryDisplay];
     }];
 }
 
@@ -298,6 +338,24 @@
 
 - (void)onRestoreTapped {
     [self runRootAction:@"restore" title:@"恢复系统更新"];
+}
+
+- (void)onCopyLogTapped {
+    NSString *text = self.logTextView.text ?: @"";
+    [UIPasteboard generalPasteboard].string = text;
+
+    [self.copyLogButton setImage:[UIImage systemImageNamed:@"checkmark"] forState:UIControlStateNormal];
+    [self.copyLogButton setTitle:@" 已复制" forState:UIControlStateNormal];
+    self.copyLogButton.tintColor = [UIColor systemGreenColor];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf.copyLogButton setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
+        [strongSelf.copyLogButton setTitle:@" 复制" forState:UIControlStateNormal];
+        strongSelf.copyLogButton.tintColor = [UIColor systemBlueColor];
+    });
 }
 
 - (void)onClearUpdateInfoTapped {
